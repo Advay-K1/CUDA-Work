@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <glob.h>
 #include <sys/mman.h>
@@ -159,20 +160,44 @@ inline double rel_error(const Mlp &m, const std::vector<float> &ref) {
 }
 
 // ------------------------------------------------------------------- timing
-// Wall-clock throughput; job.sh logs clocks and power alongside.
-inline double time_sustained_us(const std::function<void()> &fn, double seconds = 0.4) {
+// NVML (loaded at run time): the H200 is power-capped on this workload, so joules matter as much as cycles.
+struct Nvml {
+    void *dev = nullptr;
+    int (*clock)(void *, int, unsigned *) = nullptr;
+    int (*energy)(void *, unsigned long long *) = nullptr;
+    Nvml() {
+        void *l = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+        if (!l) return;
+        auto init = (int (*)())dlsym(l, "nvmlInit_v2");
+        auto get = (int (*)(const char *, void **))dlsym(l, "nvmlDeviceGetHandleByPciBusId_v2");
+        char bus[32];
+        if (!init || !get || init() || cudaDeviceGetPCIBusId(bus, 32, 0) || get(bus, &dev)) { dev = nullptr; return; }
+        clock = (decltype(clock))dlsym(l, "nvmlDeviceGetClockInfo");
+        energy = (decltype(energy))dlsym(l, "nvmlDeviceGetTotalEnergyConsumption");
+    }
+    double mhz() { unsigned v = 0; return dev && !clock(dev, 1 /* SM */, &v) ? v : 0; }
+    double joules() { unsigned long long v = 0; return dev && !energy(dev, &v) ? v * 1e-3 : 0; }
+};
+struct Sustained { double us, mhz, watts, joules; };   // joules per call
+
+inline Sustained time_sustained(const std::function<void()> &fn, double seconds = 0.8) {
+    static Nvml nv;
+    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     for (int i = 0; i < 3; ++i) fn();
     CUDA_CHECK(cudaDeviceSynchronize());
-    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = now();
     fn(); CUDA_CHECK(cudaDeviceSynchronize());
-    int iters = std::max(5, (int)(seconds / std::max(1e-6, now() - t0)));
-    for (int i = 0; i < iters / 3; ++i) fn();      // reach steady clocks / temperature
+    const int iters = std::max(5, (int)(seconds / std::max(1e-6, now() - t0)));
+    for (int i = 0; i < iters / 3; ++i) fn();          // reach steady clocks
     CUDA_CHECK(cudaDeviceSynchronize());
+    double mhz = 0, e0 = nv.joules();
+    int samples = 0;
     t0 = now();
-    for (int i = 0; i < iters; ++i) fn();          // back to back, as in a running model
+    for (int i = 0; i < iters; ++i) fn();              // back to back, as in a running model
+    while (cudaStreamQuery(0) == cudaErrorNotReady) { mhz += nv.mhz(); ++samples; usleep(10000); }
     CUDA_CHECK(cudaDeviceSynchronize());
-    return (now() - t0) / iters * 1e6;
+    const double dt = now() - t0, j = nv.joules() - e0;
+    return {dt / iters * 1e6, samples ? mhz / samples : 0, j / dt, j / iters};
 }
 // One isolated call, launch to completion (median).
 inline double time_isolated_us(const std::function<void()> &fn, int n = 21) {
@@ -189,9 +214,14 @@ inline void report(const char *name, const Mlp &m, const std::function<void()> &
     CUDA_CHECK(cudaMemset(m.h, 0, (size_t)m.S * INTER * 2));
     CUDA_CHECK(cudaMemset(m.y, 0, (size_t)m.S * HIDDEN * 2));
     fn(); CUDA_CHECK(cudaDeviceSynchronize());
-    double err = rel_error(m, ref), sus = time_sustained_us(fn), iso = time_isolated_us(fn), err2 = rel_error(m, ref);
-    printf("%-22s S=%-6d sustained %9.1f us  %7.1f TFLOP/s | isolated %9.1f us | rel err %.3e (after loop %.3e)\n",
-           name, m.S, sus, m.flops() / sus * 1e-6, iso, err, err2);
+    if (getenv("BENCH_ONCE")) { printf("%s S=%d ran once (profiling)\n", name, m.S); return; }
+    double err = rel_error(m, ref);
+    const Sustained t = time_sustained(fn);
+    const double sus = t.us, iso = time_isolated_us(fn), err2 = rel_error(m, ref);
+    const double tf = m.flops() / sus * 1e-6;
+    printf("%-22s S=%-5d %8.1f us %6.1f TFLOP/s | %4.0f MHz %3.0f W %.3f J/call | %4.1f%% of peak/clk | isolated %8.1f us | "
+           "rel err %.3e %.3e\n", name, m.S, sus, tf, t.mhz, t.watts, t.joules,
+           t.mhz ? 100 * tf * 1e6 / (PEAK_FLOP_PER_CLK * t.mhz) : 0, iso, err, err2);
     fflush(stdout);
 }
 inline std::vector<int> seq_lens(int argc, char **argv, std::vector<int> def) {
