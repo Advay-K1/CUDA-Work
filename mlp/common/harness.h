@@ -180,7 +180,7 @@ struct Nvml {
 };
 struct Sustained { double us, mhz, watts, joules; };   // joules per call
 
-inline Sustained time_sustained(const std::function<void()> &fn, double seconds = 0.8) {
+inline Sustained time_sustained(const std::function<void()> &fn, double seconds = 1.2) {
     static Nvml nv;
     auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     for (int i = 0; i < 3; ++i) fn();

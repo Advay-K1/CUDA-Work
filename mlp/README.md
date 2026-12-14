@@ -32,3 +32,15 @@ reducing data movement matters even when no bandwidth limit is hit.
 |---|---|---|---|---|
 | naive tiled | - | 6.5 TFLOP/s | - | 2.57e-3 |
 | cuBLAS | 598 TFLOP/s | 644 TFLOP/s | 648 TFLOP/s (1908 us) | 2.58e-3 |
+| v1 128x256, gate and up back to back | 487 TFLOP/s | 632 TFLOP/s | 628 TFLOP/s (same job: cuBLAS 632) | 2.14e-3 |
+| v2 gate+up in one tile (2 x 64x128 accumulators) | 516 TFLOP/s | 609 TFLOP/s | 593-614 TFLOP/s (same job: cuBLAS 630) | 1.89e-3 |
+
+Nodes and temperatures differ between jobs, so compare a version only with the cuBLAS run from the same job.
+
+## Log
+
+- **v1** ties cuBLAS. Nsight Compute: down keeps the tensor cores ~98% busy while active (776K cycles vs 763K ideal),
+  gate/up only 84% (1825K vs 1526K). L2 is ~60% utilized, so it is not the limit.
+- **v2 is a regression.** Fusing gate and up in registers removed epilogue work but phase 1 got slower (2012K cycles).
+  Suspected cause: 64x128 WGMMAs read the x tile from shared memory twice, ~96 B/clk of operands + ~47 B/clk of TMA
+  fills against a ~128 B/clk port. 64x256 needs ~80 + 47.

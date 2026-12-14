@@ -11,5 +11,5 @@
 nvidia-smi --query-gpu=name,driver_version,clocks.max.sm,power.limit,memory.total --format=csv
 nvidia-smi --query-gpu=clocks.sm,power.draw.instant,temperature.gpu,clocks_event_reasons.active --format=csv,noheader -lms 200 > logs/$SLURM_JOB_ID.smi &
 SMI=$!
-for c in "$@"; do echo "### $c"; $c; done
+for c in "$@"; do echo "### $c"; timeout 100 $c 2>&1 || echo "EXIT $?"; done
 kill $SMI
