@@ -1,18 +1,18 @@
 /*
 Qwen3-8B MLP prefill on H200: y = down( silu(gate(x)) * up(x) ), bf16 in/out, FP32 accumulate.
 
-v6: a persistent WGMMA kernel that runs gate/up tiles, then down tiles.
-  - Long prompts: two launches, one per phase. SMs stay in step, so neighbours share HBM and L2 reads.
-  - Short prompts (S <= 384): one launch. A down tile starts once its own token rows of h are complete (per-row
-    counters). The ~14 us saved per launch outweighs the lost lockstep there.
+v7: two launches of one persistent WGMMA kernel (v4 plus SM pairs; the single launch of v5/v6 is gone).
   - Tiles of both operands stream through a 4-slot shared-memory ring with TMA. There is no producer warp: the
     last warp to finish with a ring slot (shared-memory atomic) issues that slot's next load.
   - Each of two warpgroups owns a 64x256 FP32 accumulator in registers and drives m64n256k16 WGMMAs.
-  - Phase 1 (gate/up) runs gate then up for the same output tile. silu(g) waits in registers as bf16 (64 per thread)
+  - Phase 1 runs gate then up for the same output tile. silu(g) waits in registers as bf16 (64 per thread)
     during the up pass, so shared memory is left entirely to the ring: 3 slots starve the tensor cores.
   - SiLU uses single-instruction ex2/rcp approximations instead of an IEEE division.
   - K-split: when the tiles would not fill the GPU evenly (short prompts), KS SMs each sum 1/KS of the inner
     dimension of one tile and part 0 adds the FP32 partials.
+  - SM pairs (PAIR, a 2-block cluster): both SMs work on the same weight columns and neighbouring token rows. The
+    ring counter is shared: the last of their 16 warps to finish with a slot issues its next loads for both. Each
+    weight slot is read from L2 once and multicast, which removes a third of the L2 reads.
   - Tiles run in groups of 16 token-row tiles, columns in order inside a group: SMs working side by side share
     each weight tile's HBM read, and x is reused from L2. Less traffic = less power = higher clock.
 */
@@ -29,8 +29,6 @@ struct Args {
     int S;
     float *partial;                               // K-split partial sums
     int *ready;                                   // K-split partials available, per warpgroup
-    int *rows_done;                               // gate/up tiles finished per token-row tile, over all calls
-    int rows_target;                              // value of rows_done once this call's h row is complete
     unsigned long long *diag;
     int group;                                    // token-row tiles per scheduling group
 };
@@ -45,82 +43,89 @@ constexpr int THREADS = WG * 128;
 
 __device__ __forceinline__ void wg_sync(int id) { asm volatile("bar.sync %0, 128;" ::"r"(id) : "memory"); }
 
-struct Stats { uint64_t wait = 0, epi = 0; };
-
-// Work units are numbered gate/up first, then down; SM b runs units b, b + gridDim.x, ... in order.
-// unit = first + tile * KS + part. `it` counts ring iterations over the whole kernel.
-template <Phase V, int KS, bool DIAG>
-__device__ __forceinline__ void run_phase(const Args &args, uint8_t *sm, int first, int units, int &it, float (&d)[128], Stats &st) {
+template <Phase V, int KS, bool PAIR, bool DIAG>
+__global__ __maxnreg__((255)) __cluster_dims__((PAIR ? 2 : 1), 1, 1) void mlp_kernel(const __grid_constant__ Args args) {
+    extern __shared__ __align__(1024) uint8_t sm[];
     uint64_t *full = (uint64_t *)(sm + BAR_OFF);
     int *done = (int *)(full + STAGES);                        // warps finished with each ring slot
 
     constexpr int OPS = V == GATE_UP ? 2 : 1;                  // gate pass, then up pass
     constexpr int COLS = (V == DOWN ? HIDDEN : INTER) / BN;
     constexpr int NK = (V == DOWN ? INTER : HIDDEN) / BK / KS;
-    const int rows = (args.S + TM - 1) / TM;
-    const int G = gridDim.x, b = blockIdx.x;
-    const int u0 = (b >= first ? b : b + (first - b + G - 1) / G * G) - first;  // this SM's first unit
-    const int it0 = it;                                        // always a multiple of STAGES
+    constexpr int C = PAIR ? 2 : 1, TH = TM * C;               // SMs per tile, token rows per tile
+    const int G = gridDim.x / C, b = blockIdx.x / C, me = blockIdx.x % C;
+    const int rows = (args.S + TH - 1) / TH;
+    const int units = rows * COLS * KS;                        // unit = tile * KS + part
+    const int part = b % KS;                                   // G % KS == 0, so fixed per block
 
     auto locate = [&](int t, int &row, int &col) {             // tile index -> first output row / column
         const int g = t / (args.group * COLS), in = t - g * args.group * COLS;
         const int n = min(args.group, rows - g * args.group);
-        row = (g * args.group + in % n) * TM;
+        row = (g * args.group + in % n) * TH;
         col = in / n * BN;
     };
     // Issue the loads of ring iteration `i` (its tile, pass and k all follow from it).
     auto issue = [&](int i) {
-        const int j = i - it0, unit = u0 + j / (NK * OPS) * G;
+        const int unit = b + i / (NK * OPS) * G;
         if (unit >= units) return;
         int row, col;
         locate(unit / KS, row, col);
-        if (V == DOWN && j % NK == 0) {                        // wait for this tile's rows of h
-            while (atomicAdd(args.rows_done + row / TM, 0) - args.rows_target < 0) {}
-            __threadfence();
-        }
-        const int k = (j % NK + unit % KS * NK) * BK, s = i % STAGES;
+        const int k = (i % NK + part * NK) * BK, s = i % STAGES;
         uint8_t *p = sm + s * SLOT;
-        mbar_arrive_expect_tx(full + s, SLOT);
-        tma_load_2d(p, V == DOWN ? &args.down : j / NK % 2 ? &args.up : &args.gate, full + s, k, col);
-        tma_load_2d(p + B_BYTES, V == DOWN ? &args.h : &args.x, full + s, k, row);
+        const CUtensorMap *w = V == DOWN ? &args.down : i / NK % 2 ? &args.up : &args.gate;
+        const CUtensorMap *in = V == DOWN ? &args.h : &args.x;
+        if constexpr (PAIR) {
+            for (int m = 0; m < C; ++m) mbar_arrive_expect_tx_remote(full + s, m, SLOT);
+            tma_load_2d_multicast(p, w, full + s, k, col, 3);
+            for (int m = 0; m < C; ++m) tma_load_2d_multicast(p + B_BYTES, in, full + s, k, row + m * TM, 1 << m);
+        } else {
+            mbar_arrive_expect_tx(full + s, SLOT);
+            tma_load_2d(p, w, full + s, k, col);
+            tma_load_2d(p + B_BYTES, in, full + s, k, row);
+        }
     };
     auto release = [&](int i) {                                // called once per warp per iteration
-        if (atomicAdd(done + i % STAGES, 1) == WG * 4 - 1) {
-            done[i % STAGES] = 0;
+        int *q = done + i % STAGES;
+        if constexpr (PAIR) {                                  // the counter lives in the pair's first SM
+            if (cluster_add(q, 0, 1) == C * WG * 4 - 1) {
+                cluster_add(q, 0, -C * WG * 4);
+                issue(i + STAGES);
+            }
+        } else if (atomicAdd(q, 1) == WG * 4 - 1) {
+            *q = 0;
             issue(i + STAGES);
         }
     };
 
     const int tid = threadIdx.x;
-    if (tid == 0)
-        for (int i = 0; i < STAGES; ++i) issue(it0 + i);
+    if (tid == 0) {
+        for (int i = 0; i < STAGES; ++i) { mbar_init(full + i, 1); done[i] = 0; }
+        mbar_init_fence();
+    }
+    if (PAIR) cluster_sync(); else __syncthreads();
+    if (tid == 0 && me == 0)
+        for (int i = 0; i < STAGES; ++i) issue(i);
 
     const int wg = tid / 128, wtid = tid % 128, lane = tid % 32, warp = wtid / 32;
     const bool leader = wtid == 0;
     uint8_t *epi = sm + EPI_OFF + wg * 2 * CHUNK;
+    int it = 0;
+    float d[128];
     uint32_t g[V == GATE_UP ? 64 : 1];                         // this thread's share of silu(gate), packed bf16 pairs
-    uint64_t c1 = 0;
-    int stored_row = -1;                                       // h row whose TMA stores are still in flight
-    auto publish = [&] {                                       // leader: make the last tile's rows visible to down
-        tma_store_wait();
-        if (V == GATE_UP && stored_row >= 0) {
-            __threadfence();
-            atomicAdd(args.rows_done + stored_row, 1);
-        }
-    };
+    uint64_t c_wait = 0, c_epi = 0, c0 = clock64(), c1;
+    for (auto &v : d) v = 0;
 
-    for (int unit = u0; unit < units; unit += G) {
-        const int part = unit % KS;
+    for (int unit = b; unit < units; unit += G) {
         int row, col;
         locate(unit / KS, row, col);
-        row += wg * 64;
+        row += me * TM + wg * 64;
 #pragma unroll
         for (int op = 0; op < OPS; ++op) {
             for (int k = 0; k < NK; ++k, ++it) {
                 const int s = it % STAGES;
                 if (DIAG) c1 = clock64();
                 mbar_wait(full + s, (it / STAGES) & 1);
-                if (DIAG) st.wait += clock64() - c1;
+                if (DIAG) c_wait += clock64() - c1;
                 const uint64_t db = wgmma_desc(sm + s * SLOT);
                 const uint64_t da = wgmma_desc(sm + s * SLOT + B_BYTES + wg * 64 * BK * 2);
                 wgmma_fence();
@@ -137,9 +142,9 @@ __device__ __forceinline__ void run_phase(const Args &args, uint8_t *sm, int fir
             if (DIAG) c1 = clock64();
 
             if constexpr (KS > 1) {                            // combine the K-split partial sums
-                const size_t slot = (size_t)first * 2 + unit / KS * OPS + op;  // disjoint between phases
+                const size_t slot = (size_t)(unit / KS) * OPS + op;
                 int *ready = args.ready + slot * WG + wg;
-                float *q = args.partial + (slot * 3 * WG + wg) * 128 * 128 + wtid;
+                float *q = args.partial + (slot * (KS - 1) * WG + wg) * 128 * 128 + wtid;
                 if (part) {
                     q += (size_t)(part - 1) * WG * 128 * 128;
 #pragma unroll
@@ -147,7 +152,7 @@ __device__ __forceinline__ void run_phase(const Args &args, uint8_t *sm, int fir
                     __threadfence();
                     wg_sync(wg + 1);
                     if (leader) atomicAdd(ready, 1);
-                    if (DIAG) st.epi += clock64() - c1;
+                    if (DIAG) c_epi += clock64() - c1;
                     continue;
                 }
                 if (leader) {
@@ -165,7 +170,7 @@ __device__ __forceinline__ void run_phase(const Args &args, uint8_t *sm, int fir
                 if (op == 0) {                                 // keep silu(g) in registers for the up pass
 #pragma unroll
                     for (int e = 0; e < 64; ++e) g[e] = pack_bf16(silu(d[2 * e]), silu(d[2 * e + 1]));
-                    if (DIAG) st.epi += clock64() - c1;
+                    if (DIAG) c_epi += clock64() - c1;
                     continue;
                 }
             }
@@ -174,7 +179,7 @@ __device__ __forceinline__ void run_phase(const Args &args, uint8_t *sm, int fir
             for (int c = 0; c < BN / 64; ++c) {
                 uint8_t *buf = epi + c % 2 * CHUNK;
                 if (c % 2 == 0) {                              // both entries free again
-                    if (leader) c ? tma_store_wait_read() : publish();
+                    if (leader) tma_store_wait_read();
                     wg_sync(wg + 1);
                 }
 #pragma unroll
@@ -199,48 +204,15 @@ __device__ __forceinline__ void run_phase(const Args &args, uint8_t *sm, int fir
                     tma_store_commit();
                 }
             }
-            stored_row = row / TM;
-            if (DIAG) st.epi += clock64() - c1;
+            if (DIAG) c_epi += clock64() - c1;
         }
     }
-    if (leader) publish();
-}
-
-__device__ __forceinline__ uint64_t now_ns() {
-    uint64_t t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-}
-
-enum Launch { BOTH, ONLY_GATE_UP, ONLY_DOWN };
-
-template <int KS1, int KS2, Launch L, bool DIAG>
-__global__ __maxnreg__((255)) void mlp_kernel(const __grid_constant__ Args args) {
-    extern __shared__ __align__(1024) uint8_t sm[];
-    const uint64_t t0 = DIAG ? now_ns() : 0, c0 = DIAG ? clock64() : 0;
-    if (threadIdx.x == 0) {
-        uint64_t *full = (uint64_t *)(sm + BAR_OFF);
-        for (int i = 0; i < STAGES; ++i) { mbar_init(full + i, 1); ((int *)(full + STAGES))[i] = 0; }
-        mbar_init_fence();
+    if (DIAG && leader) {
+        unsigned long long *q = args.diag + (blockIdx.x * WG + wg) * 3;
+        q[0] = clock64() - c0; q[1] = c_wait; q[2] = c_epi;
     }
-    __syncthreads();
-
-    const int rows = (args.S + TM - 1) / TM;
-    const int n1 = L == ONLY_DOWN ? 0 : rows * (INTER / BN) * KS1, n2 = rows * (HIDDEN / BN) * KS2;
-    int it = 0;
-    float d[128];
-    for (auto &v : d) v = 0;
-    Stats s1, s2;
-    if (L != ONLY_DOWN) run_phase<GATE_UP, KS1, DIAG>(args, sm, 0, n1, it, d, s1);
-    if (L == BOTH) __syncthreads();
-    const uint64_t c1 = DIAG ? clock64() : 0;
-    if (L != ONLY_GATE_UP) run_phase<DOWN, KS2, DIAG>(args, sm, n1, n2, it, d, s2);
-
-    if (DIAG && threadIdx.x == 0) {                            // sampled on warpgroup 0
-        unsigned long long *q = args.diag + blockIdx.x * 8;
-        q[0] = t0; q[1] = now_ns(); q[2] = clock64() - c0; q[3] = c1 - c0;
-        q[4] = s1.wait; q[5] = s1.epi; q[6] = s2.wait; q[7] = s2.epi;
-    }
+    if (leader) tma_store_wait();
+    if (PAIR) cluster_sync();                                  // the partner may still issue loads into this SM
 }
 
 // --------------------------------------------------------------------------- host
@@ -261,22 +233,14 @@ static int pick_split(int tiles, double over2, double over4) {
     return c2 < best && c2 <= c4 ? 2 : c4 < best ? 4 : 1;
 }
 
-template <bool D>
-static void configure() {                                      // allow the full shared memory in every variant
-    for (auto k : {mlp_kernel<1, 1, BOTH, D>, mlp_kernel<1, 2, BOTH, D>, mlp_kernel<1, 4, BOTH, D>, mlp_kernel<2, 1, BOTH, D>,
-                   mlp_kernel<2, 2, BOTH, D>, mlp_kernel<2, 4, BOTH, D>, mlp_kernel<1, 1, ONLY_GATE_UP, D>, mlp_kernel<2, 1, ONLY_GATE_UP, D>,
-                   mlp_kernel<1, 1, ONLY_DOWN, D>, mlp_kernel<1, 2, ONLY_DOWN, D>, mlp_kernel<1, 4, ONLY_DOWN, D>})
-        CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-}
-
-void bench(const char *name, int group, const Mlp &m, const std::vector<float> &ref) {
+void bench(const char *name, bool pair, const Mlp &m, const std::vector<float> &ref) {
     if (const char *f = getenv("BENCH_FILTER")) if (!strstr(name, f)) return;
-    const int rows = (m.S + TM - 1) / TM, t1 = rows * INTER / BN, t2 = rows * HIDDEN / BN;
-    const int ks1 = pick_split(t1, 1.2, 99), ks2 = pick_split(t2, 1.08, 1.15);
-    const bool single = m.S <= (getenv("BENCH_SINGLE") ? atoi(getenv("BENCH_SINGLE")) : 384);
+    const int C = pair ? 2 : 1;
+    const int rows = (m.S + TM * C - 1) / (TM * C), t1 = rows * INTER / BN, t2 = rows * HIDDEN / BN;
+    const int ks1 = pair ? 1 : pick_split(t1, 1.2, 99), ks2 = pair ? 1 : pick_split(t2, 1.08, 1.15);
     Args a;
     a.S = m.S;
-    a.group = std::min(group, rows);
+    a.group = std::min(16 / C, rows);
     a.x = tensor_map(m.x, m.S, HIDDEN, TM);
     a.gate = tensor_map(m.gate, INTER, HIDDEN, BN);
     a.up = tensor_map(m.up, INTER, HIDDEN, BN);
@@ -284,66 +248,50 @@ void bench(const char *name, int group, const Mlp &m, const std::vector<float> &
     a.h = tensor_map(m.h, m.S, INTER, TM);
     a.hbox = tensor_map(m.h, m.S, INTER, 64);
     a.ybox = tensor_map(m.y, m.S, HIDDEN, 64);
-    // K-split scratch, indexed by global unit; only allocated when splitting.
-    const size_t slots = (size_t)(t1 * ks1 + t2 * ks2) * 2 + 8;
-    CUDA_CHECK(cudaMalloc(&a.partial, ks1 * ks2 > 1 ? slots * 3 * WG * 128 * 128 * 4 : 4));
-    CUDA_CHECK(cudaMalloc(&a.ready, slots * WG * 4));
-    CUDA_CHECK(cudaMemset(a.ready, 0, slots * WG * 4));
-    CUDA_CHECK(cudaMalloc(&a.rows_done, rows * 4));
-    CUDA_CHECK(cudaMemset(a.rows_done, 0, rows * 4));
-    CUDA_CHECK(cudaMalloc(&a.diag, 132 * 64));
-    a.rows_target = 0;
-    auto launch = [&](auto k, int units) {
-        k<<<std::min(132, units), THREADS, SMEM>>>(a);
+    CUDA_CHECK(cudaMalloc(&a.diag, 132 * WG * 24));
+    const size_t slots = std::max<size_t>(1, std::max(t1 * 2 * (ks1 - 1), t2 * (ks2 - 1)));
+    CUDA_CHECK(cudaMalloc(&a.partial, slots * WG * 128 * 128 * 4));
+    CUDA_CHECK(cudaMalloc(&a.ready, t1 * 2 * WG * 4));
+    CUDA_CHECK(cudaMemset(a.ready, 0, t1 * 2 * WG * 4));
+    const int g1 = std::min(132 / C, t1 * ks1) * C, g2 = std::min(132 / C, t2 * ks2) * C;
+    auto run = [&](auto k, int g) {
+        CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        k<<<g, THREADS, SMEM>>>(a);
     };
-    auto dispatch = [&](auto diag) {
+    auto p1 = [&](auto diag) {
         constexpr bool D = decltype(diag)::value;
-        a.rows_target += INTER / BN * WG;
-        if (single) {
-            launch(ks1 == 1 ? (ks2 == 1 ? mlp_kernel<1, 1, BOTH, D> : ks2 == 2 ? mlp_kernel<1, 2, BOTH, D> : mlp_kernel<1, 4, BOTH, D>)
-                            : (ks2 == 1 ? mlp_kernel<2, 1, BOTH, D> : ks2 == 2 ? mlp_kernel<2, 2, BOTH, D> : mlp_kernel<2, 4, BOTH, D>),
-                   t1 * ks1 + t2 * ks2);
-        } else {
-            launch(ks1 == 1 ? mlp_kernel<1, 1, ONLY_GATE_UP, D> : mlp_kernel<2, 1, ONLY_GATE_UP, D>, t1 * ks1);
-            launch(ks2 == 1 ? mlp_kernel<1, 1, ONLY_DOWN, D> : ks2 == 2 ? mlp_kernel<1, 2, ONLY_DOWN, D> : mlp_kernel<1, 4, ONLY_DOWN, D>, t2 * ks2);
-        }
+        run(pair ? mlp_kernel<GATE_UP, 1, true, D> : ks1 == 1 ? mlp_kernel<GATE_UP, 1, false, D> : mlp_kernel<GATE_UP, 2, false, D>, g1);
     };
-    configure<false>();
-    configure<true>();
-    report(name, m, [&] { dispatch(std::false_type{}); }, ref);
+    auto p2 = [&](auto diag) {
+        constexpr bool D = decltype(diag)::value;
+        run(pair ? mlp_kernel<DOWN, 1, true, D> : ks2 == 1 ? mlp_kernel<DOWN, 1, false, D> : ks2 == 2 ? mlp_kernel<DOWN, 2, false, D> : mlp_kernel<DOWN, 4, false, D>, g2);
+    };
+    report(name, m, [&] { p1(std::false_type{}); p2(std::false_type{}); }, ref);
     CUDA_CHECK(cudaGetLastError());
-    if (single && !getenv("BENCH_ONCE")) {
-        // Instrumented call in the middle of sustained load, so clocks are the throttled ones.
-        const int warm = std::max(20, (int)(400000 / (m.S * 0.46)));
-        for (int i = 0; i < warm; ++i) dispatch(std::false_type{});
-        dispatch(std::true_type{});
-        CUDA_CHECK(cudaDeviceSynchronize());
-        std::vector<unsigned long long> q(std::min(132, t1 * ks1 + t2 * ks2) * 8);
-        const int blocks = q.size() / 8;
-        cudaMemcpy(q.data(), a.diag, q.size() * 8, cudaMemcpyDeviceToHost);
-        double t0 = 1e30, t1e = 0, clk = 0, p1 = 0, w1 = 0, e1 = 0, w2 = 0, e2 = 0, mhz = 0, mx = 0;
-        for (int i = 0; i < blocks; ++i) {
-            auto *r = &q[i * 8];
-            t0 = std::min(t0, (double)r[0]); t1e = std::max(t1e, (double)r[1]); mx = std::max(mx, (double)r[2]);
-            mhz += 1e3 * r[2] / (r[1] - r[0]) / blocks;
-            clk += (double)r[2] / blocks; p1 += (double)r[3] / blocks;
-            w1 += (double)r[4] / blocks; e1 += (double)r[5] / blocks; w2 += (double)r[6] / blocks; e2 += (double)r[7] / blocks;
-        }
-        const double ideal = m.flops() / 132 / 4096;
-        printf("    group %d split %d/%d, %d SMs: first start to last end %.1f us at %.0f MHz | clk avg %.0f max %.0f, ideal %.0f (%.1f%% / %.1f%%)\n"
-               "    gate+up %.0f clk (ideal %.0f): load wait %.1f%% epilogue %.1f%% | down %.0f clk (ideal %.0f): load wait %.1f%% epilogue %.1f%%\n",
-               a.group, ks1, ks2, blocks, (t1e - t0) * 1e-3, mhz, clk, mx, ideal, 100 * ideal / clk, 100 * ideal / mx, p1, ideal * 2 / 3,
-               100 * w1 / p1, 100 * e1 / p1, clk - p1, ideal / 3, 100 * w2 / (clk - p1), 100 * e2 / (clk - p1));
+    if (!getenv("BENCH_ONCE")) {
+        auto diag = [&](const char *what, int g, int ks, double fl) {
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<unsigned long long> q(g * WG * 3);
+            cudaMemcpy(q.data(), a.diag, q.size() * 8, cudaMemcpyDeviceToHost);
+            double s[3] = {}, mx = 0;
+            for (size_t i = 0; i < q.size(); ++i) { s[i % 3] += (double)q[i] / (g * WG); if (i % 3 == 0) mx = std::max(mx, (double)q[i]); }
+            printf("    %-8s split %d on %3d SMs: avg %8.0f max %8.0f clk, ideal (132 SMs) %8.0f = %4.1f%% of max | load wait %4.1f%% | epilogue %4.1f%%\n",
+                   what, ks, g, s[0], mx, fl / 132 / 4096, 100 * fl / 132 / 4096 / mx, 100 * s[1] / s[0], 100 * s[2] / s[0]);
+        };
+        p1(std::true_type{});
+        diag("gate+up", g1, ks1, m.flops() * 2 / 3);
+        p2(std::true_type{});
+        diag("down", g2, ks2, m.flops() / 3);
     }
-    cudaFree(a.diag); cudaFree(a.partial); cudaFree(a.ready); cudaFree(a.rows_done);
+    cudaFree(a.diag); cudaFree(a.partial); cudaFree(a.ready);
 }
 
 int main(int argc, char **argv) {
-    const char *g = getenv("BENCH_GROUPS");                    // e.g. "16,8,4"
-    for (int S : seq_lens(argc, argv, {256, 512, 1024, 2048, 4096})) {
+    for (int S : seq_lens(argc, argv, {512, 1024, 2048, 4096})) {
         Mlp m = make_mlp(S);
         auto ref = fp32_reference(m);
-        for (const char *p = g ? g : "16"; p; p = strchr(p, ',') ? strchr(p, ',') + 1 : nullptr) bench("v6", atoi(p), m, ref);
+        bench("v7 single", false, m, ref);
+        bench("v7 pair", true, m, ref);
         free_mlp(m);
     }
 }

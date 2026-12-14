@@ -50,6 +50,28 @@ __device__ __forceinline__ void tma_load_2d_multicast(void *dst, const CUtensorM
         "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster "
         "[%0], [%1, {%3, %4}], [%2], %5;" ::"r"(smem_addr(dst)), "l"(map), "r"(smem_addr(bar)), "r"(c0), "r"(c1), "h"(mask) : "memory");
 }
+// Thread block cluster: rank, barrier, and operations on another block's shared memory (same offset as `p` here).
+__device__ __forceinline__ uint32_t cluster_rank() {
+    uint32_t r;
+    asm("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+    return r;
+}
+__device__ __forceinline__ void cluster_sync() {
+    asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+__device__ __forceinline__ uint32_t cluster_addr(const void *p, uint32_t cta) {
+    uint32_t a;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(a) : "r"(smem_addr(p)), "r"(cta));
+    return a;
+}
+__device__ __forceinline__ int cluster_add(int *p, uint32_t cta, int v) {
+    int r;
+    asm volatile("atom.acq_rel.cluster.shared::cluster.add.s32 %0, [%1], %2;" : "=r"(r) : "r"(cluster_addr(p, cta)), "r"(v) : "memory");
+    return r;
+}
+__device__ __forceinline__ void mbar_arrive_expect_tx_remote(uint64_t *b, uint32_t cta, uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;" ::"r"(cluster_addr(b, cta)), "r"(bytes) : "memory");
+}
 // Arrive on the same barrier in another block of the cluster.
 __device__ __forceinline__ void mbar_arrive_remote(uint64_t *b, uint32_t cta) {
     asm volatile("{\n.reg .b32 a;\nmapa.shared::cluster.u32 a, %0, %1;\nmbarrier.arrive.release.cluster.shared::cluster.b64 _, [a];\n}"
