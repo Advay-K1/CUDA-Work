@@ -36,6 +36,8 @@ reducing data movement matters even when no bandwidth limit is hit.
 | v2 gate+up in one tile (2 x 64x128 accumulators) | 516 TFLOP/s | 609 TFLOP/s | 593-614 TFLOP/s (same job: cuBLAS 630) | 1.89e-3 |
 | v3 fast SiLU, gate held in shared memory, 16-row groups | 484 TFLOP/s | 654 TFLOP/s (same job: cuBLAS 634) | 653 TFLOP/s (same job: cuBLAS 636-638) | 2.14e-3 |
 | v4 4-slot ring, silu(g) in registers, K-split | 572 (cuBLAS 581) | 664 (cuBLAS 621) | 662 (cuBLAS 625-626) | 2.14e-3 |
+| v5 both phases in one launch | 547 (cuBLAS 567) | 637 (v4 658, cuBLAS 614) | 629 (v4 655, cuBLAS 621) | 2.14e-3 |
+| v6 single launch for short prompts only | 537 (cuBLAS 558-560) | 629 (cuBLAS 603) | 630 (cuBLAS 612) | 2.14e-3 |
 
 v4 at S=1024: 668 vs cuBLAS 617 TFLOP/s. At S=256 it loses, 376 vs 518.
 
@@ -58,3 +60,11 @@ Nodes and temperatures differ between jobs, so compare a version only with the c
 - **v4** keeps silu(g) as packed bf16 in 64 spare registers per thread, so both phases get a 4-slot ring. Tensor-core
   efficiency while active: gate/up 94%, down 98%. K-splitting a tile over 2 SMs helps S=512 (506 -> 572 TFLOP/s) but a
   4-way split of gate/up is counterproductive.
+- **v5** (single launch, per-row dependencies) is slower than v4 for S >= 512: down tiles start out of step and stop sharing
+  loads. At S=256 it helps, 480 vs 376 TFLOP/s for v4 (different jobs), because it removes a launch gap.
+- **True clock**: cycle counter / global timer inside the kernel shows ~1330-1370 MHz under sustained load where NVML reports
+  ~1490. The "% of peak/clk" column uses NVML and therefore understates real utilization.
+- **v6** shows the single launch was not what helped v5 at S=256: one launch 475, two launches 468 TFLOP/s with the same
+  K-split choice. The dependency tracking also slows long prompts (lead over cuBLAS 2.9% vs ~5.5% for v4). Dropped.
+- **Multicast**: active idle 134 W; unicast L2 reads cost ~17 J/TB, loads multicast to SM pairs ~12 J/TB delivered.
+  Weights are 2/3 of the 14.5 GB that SMs load at S=4096, so pairing could save up to ~5% of the energy.
