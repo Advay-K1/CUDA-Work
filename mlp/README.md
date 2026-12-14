@@ -35,6 +35,9 @@ reducing data movement matters even when no bandwidth limit is hit.
 | v1 128x256, gate and up back to back | 487 TFLOP/s | 632 TFLOP/s | 628 TFLOP/s (same job: cuBLAS 632) | 2.14e-3 |
 | v2 gate+up in one tile (2 x 64x128 accumulators) | 516 TFLOP/s | 609 TFLOP/s | 593-614 TFLOP/s (same job: cuBLAS 630) | 1.89e-3 |
 | v3 fast SiLU, gate held in shared memory, 16-row groups | 484 TFLOP/s | 654 TFLOP/s (same job: cuBLAS 634) | 653 TFLOP/s (same job: cuBLAS 636-638) | 2.14e-3 |
+| v4 4-slot ring, silu(g) in registers, K-split | 572 (cuBLAS 581) | 664 (cuBLAS 621) | 662 (cuBLAS 625-626) | 2.14e-3 |
+
+v4 at S=1024: 668 vs cuBLAS 617 TFLOP/s. At S=256 it loses, 376 vs 518.
 
 Nodes and temperatures differ between jobs, so compare a version only with the cuBLAS run from the same job.
 
@@ -52,3 +55,6 @@ Nodes and temperatures differ between jobs, so compare a version only with the c
   1.41 J per call; measured 1.39-1.42 J. At 700 W that is 2.0 ms, so joules bound throughput.
 - **Ring depth**: 2 slots 55%, 3 slots 86%, 4 slots 98% tensor-core efficiency. Keep four.
 - **Row groups** (S=4096, gate/up HBM reads): all rows 1.05 GB, 16-tile groups 0.78 GB, 8-tile groups 1.06 GB.
+- **v4** keeps silu(g) as packed bf16 in 64 spare registers per thread, so both phases get a 4-slot ring. Tensor-core
+  efficiency while active: gate/up 94%, down 98%. K-splitting a tile over 2 SMs helps S=512 (506 -> 572 TFLOP/s) but a
+  4-way split of gate/up is counterproductive.

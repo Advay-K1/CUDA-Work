@@ -102,7 +102,14 @@ __device__ __forceinline__ void wgmma_m64n128k16(float (&d)[64], uint64_t a, uin
 // v / (1 + expf(-v)) compiles to an IEEE-exact division and costs several times more.
 __device__ __forceinline__ float silu(float v) {
     float e, r;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(v * -1.44269504f));
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.f + e));
+    asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(v * -1.44269504f));
+    asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.f + e));
     return v * r;
+}
+
+// Round two floats to a bf16 pair in one 32-bit register (lo in the low half).
+__device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
+    uint32_t r;
+    asm volatile("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(lo), "f"(hi));
+    return r;
 }

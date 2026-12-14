@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
             silu_mul<<<132 * 8, 256>>>(g, m.h, nh);
             gemm(m.down, m.h, m.y, HIDDEN, INTER);
         };
-        if (S == 2048) report("baseline/naive", m, naive, ref);
+        if (getenv("BENCH_NAIVE")) report("baseline/naive", m, naive, ref);
         report("baseline/cublas", m, cublas, ref);
         cudaFree(g);
         free_mlp(m);
