@@ -97,3 +97,12 @@ __device__ __forceinline__ void wgmma_m64n128k16(float (&d)[64], uint64_t a, uin
         : PTX_C32(0), PTX_C32(32)
         : "l"(a), "l"(b), "r"(accumulate));
 }
+
+// SiLU with single-instruction approximations (~1e-7 relative, far below bf16 precision). The plain
+// v / (1 + expf(-v)) compiles to an IEEE-exact division and costs several times more.
+__device__ __forceinline__ float silu(float v) {
+    float e, r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(v * -1.44269504f));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.f + e));
+    return v * r;
+}

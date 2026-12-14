@@ -75,12 +75,13 @@ int main() {
         size_t sm = (wg * 64 + nn) * 128;
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
         const int iters = 4000;
-        double us = time_sustained([&] { kernel<<<SMS, wg * 128, sm>>>(m.gate, iters, sink, clk); }).us;
+        const Sustained t = time_sustained([&] { kernel<<<SMS, wg * 128, sm>>>(m.gate, iters, sink, clk); });
+        const double us = t.us;
         uint64_t c[2];
         cudaMemcpy(c, clk, 16, cudaMemcpyDeviceToHost);
         double fl = 2.0 * SMS * wg * 64 * nn * 64 * iters, mhz = 1e3 * c[0] / c[1];
-        printf("wgmma %d x m64n%d : %7.1f TFLOP/s at %.0f MHz = %.1f%% of 4096 FLOP/clk/SM\n", wg, nn, fl / us * 1e-6, mhz,
-               100 * fl / (c[0] * 4096.0 * SMS));
+        printf("wgmma %d x m64n%d : %7.1f TFLOP/s at %.0f MHz = %.1f%% of 4096 FLOP/clk/SM, %.0f W, %.2f pJ/FLOP\n", wg, nn, fl / us * 1e-6, mhz,
+               100 * fl / (c[0] * 4096.0 * SMS), t.watts, t.joules / fl * 1e12);
     };
     peak(peak_wgmma<1, 256>, 1, 256);
     peak(peak_wgmma<2, 256>, 2, 256);
@@ -100,8 +101,9 @@ int main() {
         if (enc(&map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, (void *)buf, dim, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
                 CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE)) exit(1);
         int iters = 1900;
-        double us = time_sustained([&] { tma_read<<<SMS, 32, sm>>>(map, rows, iters); }).us;
-        printf("tma read %7.0f MB : %6.2f TB/s\n", rows * 8192e-6, (double)SMS * iters * 32768 / us * 1e-6);
+        const Sustained t = time_sustained([&] { tma_read<<<SMS, 32, sm>>>(map, rows, iters); });
+        const double us = t.us;
+        printf("tma read %7.0f MB : %6.2f TB/s at %.0f MHz, %.0f W\n", rows * 8192e-6, (double)SMS * iters * 32768 / us * 1e-6, t.mhz, t.watts);
         cudaFree(buf);
     }
 }

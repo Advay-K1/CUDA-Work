@@ -34,6 +34,7 @@ reducing data movement matters even when no bandwidth limit is hit.
 | cuBLAS | 598 TFLOP/s | 644 TFLOP/s | 648 TFLOP/s (1908 us) | 2.58e-3 |
 | v1 128x256, gate and up back to back | 487 TFLOP/s | 632 TFLOP/s | 628 TFLOP/s (same job: cuBLAS 632) | 2.14e-3 |
 | v2 gate+up in one tile (2 x 64x128 accumulators) | 516 TFLOP/s | 609 TFLOP/s | 593-614 TFLOP/s (same job: cuBLAS 630) | 1.89e-3 |
+| v3 fast SiLU, gate held in shared memory, 16-row groups | 484 TFLOP/s | 654 TFLOP/s (same job: cuBLAS 634) | 653 TFLOP/s (same job: cuBLAS 636-638) | 2.14e-3 |
 
 Nodes and temperatures differ between jobs, so compare a version only with the cuBLAS run from the same job.
 
@@ -44,3 +45,10 @@ Nodes and temperatures differ between jobs, so compare a version only with the c
 - **v2 is a regression.** Fusing gate and up in registers removed epilogue work but phase 1 got slower (2012K cycles).
   Suspected cause: 64x128 WGMMAs read the x tile from shared memory twice, ~96 B/clk of operands + ~47 B/clk of TMA
   fills against a ~128 B/clk port. 64x256 needs ~80 + 47.
+- **v3 finds the real v1/v2 epilogue cost**: in-kernel counters showed ~12.9K cycles per gate/up epilogue vs 1.8K for down.
+  The difference was an IEEE-exact division in SiLU. Single-instruction ex2/rcp fixes it. (The v1 theory, a slow trip
+  through L2, was wrong; the v2 tile was still slower in its main loop.)
+- **Energy model** from `roofline`: tensor cores 0.82 pJ/FLOP, L2->SM ~17 J/TB, HBM ~79 J/TB. For S=4096 that predicts
+  1.41 J per call; measured 1.39-1.42 J. At 700 W that is 2.0 ms, so joules bound throughput.
+- **Ring depth**: 2 slots 55%, 3 slots 86%, 4 slots 98% tensor-core efficiency. Keep four.
+- **Row groups** (S=4096, gate/up HBM reads): all rows 1.05 GB, 16-tile groups 0.78 GB, 8-tile groups 1.06 GB.
