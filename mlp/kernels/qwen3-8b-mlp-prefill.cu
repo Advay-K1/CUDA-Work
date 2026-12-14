@@ -1,7 +1,7 @@
 /*
 Qwen3-8B MLP prefill on H200: y = down( silu(gate(x)) * up(x) ), bf16 in/out, FP32 accumulate.
 
-v7: two launches of one persistent WGMMA kernel (v4 plus SM pairs; the single launch of v5/v6 is gone).
+Final version (v4 design, v6 split choice): two launches of one persistent WGMMA kernel.
   - Tiles of both operands stream through a 4-slot shared-memory ring with TMA. There is no producer warp: the
     last warp to finish with a ring slot (shared-memory atomic) issues that slot's next load.
   - Each of two warpgroups owns a 64x256 FP32 accumulator in registers and drives m64n256k16 WGMMAs.
@@ -10,9 +10,6 @@ v7: two launches of one persistent WGMMA kernel (v4 plus SM pairs; the single la
   - SiLU uses single-instruction ex2/rcp approximations instead of an IEEE division.
   - K-split: when the tiles would not fill the GPU evenly (short prompts), KS SMs each sum 1/KS of the inner
     dimension of one tile and part 0 adds the FP32 partials.
-  - SM pairs (PAIR, a 2-block cluster): both SMs work on the same weight columns and neighbouring token rows. The
-    ring counter is shared: the last of their 16 warps to finish with a slot issues its next loads for both. Each
-    weight slot is read from L2 once and multicast, which removes a third of the L2 reads.
   - Tiles run in groups of 16 token-row tiles, columns in order inside a group: SMs working side by side share
     each weight tile's HBM read, and x is reused from L2. Less traffic = less power = higher clock.
 */
@@ -43,8 +40,8 @@ constexpr int THREADS = WG * 128;
 
 __device__ __forceinline__ void wg_sync(int id) { asm volatile("bar.sync %0, 128;" ::"r"(id) : "memory"); }
 
-template <Phase V, int KS, bool PAIR, bool DIAG>
-__global__ __maxnreg__((255)) __cluster_dims__((PAIR ? 2 : 1), 1, 1) void mlp_kernel(const __grid_constant__ Args args) {
+template <Phase V, int KS, bool DIAG>
+__global__ __maxnreg__((255)) void mlp_kernel(const __grid_constant__ Args args) {
     extern __shared__ __align__(1024) uint8_t sm[];
     uint64_t *full = (uint64_t *)(sm + BAR_OFF);
     int *done = (int *)(full + STAGES);                        // warps finished with each ring slot
@@ -52,16 +49,15 @@ __global__ __maxnreg__((255)) __cluster_dims__((PAIR ? 2 : 1), 1, 1) void mlp_ke
     constexpr int OPS = V == GATE_UP ? 2 : 1;                  // gate pass, then up pass
     constexpr int COLS = (V == DOWN ? HIDDEN : INTER) / BN;
     constexpr int NK = (V == DOWN ? INTER : HIDDEN) / BK / KS;
-    constexpr int C = PAIR ? 2 : 1, TH = TM * C;               // SMs per tile, token rows per tile
-    const int G = gridDim.x / C, b = blockIdx.x / C, me = blockIdx.x % C;
-    const int rows = (args.S + TH - 1) / TH;
+    const int G = gridDim.x, b = blockIdx.x;
+    const int rows = (args.S + TM - 1) / TM;
     const int units = rows * COLS * KS;                        // unit = tile * KS + part
     const int part = b % KS;                                   // G % KS == 0, so fixed per block
 
     auto locate = [&](int t, int &row, int &col) {             // tile index -> first output row / column
         const int g = t / (args.group * COLS), in = t - g * args.group * COLS;
         const int n = min(args.group, rows - g * args.group);
-        row = (g * args.group + in % n) * TH;
+        row = (g * args.group + in % n) * TM;
         col = in / n * BN;
     };
     // Issue the loads of ring iteration `i` (its tile, pass and k all follow from it).
@@ -74,24 +70,13 @@ __global__ __maxnreg__((255)) __cluster_dims__((PAIR ? 2 : 1), 1, 1) void mlp_ke
         uint8_t *p = sm + s * SLOT;
         const CUtensorMap *w = V == DOWN ? &args.down : i / NK % 2 ? &args.up : &args.gate;
         const CUtensorMap *in = V == DOWN ? &args.h : &args.x;
-        if constexpr (PAIR) {
-            for (int m = 0; m < C; ++m) mbar_arrive_expect_tx_remote(full + s, m, SLOT);
-            tma_load_2d_multicast(p, w, full + s, k, col, 3);
-            for (int m = 0; m < C; ++m) tma_load_2d_multicast(p + B_BYTES, in, full + s, k, row + m * TM, 1 << m);
-        } else {
-            mbar_arrive_expect_tx(full + s, SLOT);
-            tma_load_2d(p, w, full + s, k, col);
-            tma_load_2d(p + B_BYTES, in, full + s, k, row);
-        }
+        mbar_arrive_expect_tx(full + s, SLOT);
+        tma_load_2d(p, w, full + s, k, col);
+        tma_load_2d(p + B_BYTES, in, full + s, k, row);
     };
     auto release = [&](int i) {                                // called once per warp per iteration
         int *q = done + i % STAGES;
-        if constexpr (PAIR) {                                  // the counter lives in the pair's first SM
-            if (cluster_add(q, 0, 1) == C * WG * 4 - 1) {
-                cluster_add(q, 0, -C * WG * 4);
-                issue(i + STAGES);
-            }
-        } else if (atomicAdd(q, 1) == WG * 4 - 1) {
+        if (atomicAdd(q, 1) == WG * 4 - 1) {
             *q = 0;
             issue(i + STAGES);
         }
@@ -102,8 +87,8 @@ __global__ __maxnreg__((255)) __cluster_dims__((PAIR ? 2 : 1), 1, 1) void mlp_ke
         for (int i = 0; i < STAGES; ++i) { mbar_init(full + i, 1); done[i] = 0; }
         mbar_init_fence();
     }
-    if (PAIR) cluster_sync(); else __syncthreads();
-    if (tid == 0 && me == 0)
+    __syncthreads();
+    if (tid == 0)
         for (int i = 0; i < STAGES; ++i) issue(i);
 
     const int wg = tid / 128, wtid = tid % 128, lane = tid % 32, warp = wtid / 32;
@@ -118,7 +103,7 @@ __global__ __maxnreg__((255)) __cluster_dims__((PAIR ? 2 : 1), 1, 1) void mlp_ke
     for (int unit = b; unit < units; unit += G) {
         int row, col;
         locate(unit / KS, row, col);
-        row += me * TM + wg * 64;
+        row += wg * 64;
 #pragma unroll
         for (int op = 0; op < OPS; ++op) {
             for (int k = 0; k < NK; ++k, ++it) {
@@ -212,7 +197,6 @@ __global__ __maxnreg__((255)) __cluster_dims__((PAIR ? 2 : 1), 1, 1) void mlp_ke
         q[0] = clock64() - c0; q[1] = c_wait; q[2] = c_epi;
     }
     if (leader) tma_store_wait();
-    if (PAIR) cluster_sync();                                  // the partner may still issue loads into this SM
 }
 
 // --------------------------------------------------------------------------- host
@@ -233,14 +217,13 @@ static int pick_split(int tiles, double over2, double over4) {
     return c2 < best && c2 <= c4 ? 2 : c4 < best ? 4 : 1;
 }
 
-void bench(const char *name, bool pair, const Mlp &m, const std::vector<float> &ref) {
+void bench(const char *name, const Mlp &m, const std::vector<float> &ref) {
     if (const char *f = getenv("BENCH_FILTER")) if (!strstr(name, f)) return;
-    const int C = pair ? 2 : 1;
-    const int rows = (m.S + TM * C - 1) / (TM * C), t1 = rows * INTER / BN, t2 = rows * HIDDEN / BN;
-    const int ks1 = pair ? 1 : pick_split(t1, 1.2, 99), ks2 = pair ? 1 : pick_split(t2, 1.08, 1.15);
+    const int rows = (m.S + TM - 1) / TM, t1 = rows * INTER / BN, t2 = rows * HIDDEN / BN;
+    const int ks1 = pick_split(t1, 1.2, 99), ks2 = pick_split(t2, 1.08, 1.15);
     Args a;
     a.S = m.S;
-    a.group = std::min(16 / C, rows);
+    a.group = std::min(16, rows);
     a.x = tensor_map(m.x, m.S, HIDDEN, TM);
     a.gate = tensor_map(m.gate, INTER, HIDDEN, BN);
     a.up = tensor_map(m.up, INTER, HIDDEN, BN);
@@ -253,18 +236,18 @@ void bench(const char *name, bool pair, const Mlp &m, const std::vector<float> &
     CUDA_CHECK(cudaMalloc(&a.partial, slots * WG * 128 * 128 * 4));
     CUDA_CHECK(cudaMalloc(&a.ready, t1 * 2 * WG * 4));
     CUDA_CHECK(cudaMemset(a.ready, 0, t1 * 2 * WG * 4));
-    const int g1 = std::min(132 / C, t1 * ks1) * C, g2 = std::min(132 / C, t2 * ks2) * C;
+    const int g1 = std::min(132, t1 * ks1), g2 = std::min(132, t2 * ks2);
     auto run = [&](auto k, int g) {
         CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
         k<<<g, THREADS, SMEM>>>(a);
     };
     auto p1 = [&](auto diag) {
         constexpr bool D = decltype(diag)::value;
-        run(pair ? mlp_kernel<GATE_UP, 1, true, D> : ks1 == 1 ? mlp_kernel<GATE_UP, 1, false, D> : mlp_kernel<GATE_UP, 2, false, D>, g1);
+        run(ks1 == 1 ? mlp_kernel<GATE_UP, 1, D> : mlp_kernel<GATE_UP, 2, D>, g1);
     };
     auto p2 = [&](auto diag) {
         constexpr bool D = decltype(diag)::value;
-        run(pair ? mlp_kernel<DOWN, 1, true, D> : ks2 == 1 ? mlp_kernel<DOWN, 1, false, D> : ks2 == 2 ? mlp_kernel<DOWN, 2, false, D> : mlp_kernel<DOWN, 4, false, D>, g2);
+        run(ks2 == 1 ? mlp_kernel<DOWN, 1, D> : ks2 == 2 ? mlp_kernel<DOWN, 2, D> : mlp_kernel<DOWN, 4, D>, g2);
     };
     report(name, m, [&] { p1(std::false_type{}); p2(std::false_type{}); }, ref);
     CUDA_CHECK(cudaGetLastError());
@@ -290,8 +273,7 @@ int main(int argc, char **argv) {
     for (int S : seq_lens(argc, argv, {512, 1024, 2048, 4096})) {
         Mlp m = make_mlp(S);
         auto ref = fp32_reference(m);
-        bench("v7 single", false, m, ref);
-        bench("v7 pair", true, m, ref);
+        bench("kernel", m, ref);
         free_mlp(m);
     }
 }
